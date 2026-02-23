@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>SFMC MCP Chat</title>
+  <link rel="stylesheet" href="./styles.css"/>
+</head>
+<body class="chat-body">
+
+  <div class="chat-app">
+
+    <aside class="chat-sidebar">
+      <div class="chat-brand">
+        <div class="chat-logo"></div>
+        <div>
+          <div class="chat-title">SFMC MCP</div>
+          <div class="chat-subtitle">Conversational metadata analysis</div>
+        </div>
+      </div>
+
+      <div class="chat-meta">
+        <p><strong>Rules</strong></p>
+        <ul>
+          <li>Metadata-only</li>
+          <li>No row-level data</li>
+          <li>No PII values</li>
+          <li>Read-only tools</li>
+        </ul>
+      </div>
+
+      <div class="chat-sidebar-actions">
+        <button class="small" id="btnClear">Clear chat</button>
+        <button class="small danger" id="btnExport">Export JSON</button>
+      </div>
+    </aside>
+
+    <main class="chat-main">
+      <header class="chat-header">
+        <div>
+          <div class="chat-header-title">SFMC Assistant</div>
+          <div class="chat-header-subtitle">
+            Ask: <span class="mono">How many DEs exist?</span> · <span class="mono">List published journeys</span> · <span class="mono">Is my entry DE ready?</span>
+          </div>
+        </div>
+        <div class="chat-header-right">
+          <span class="kbd">Enter</span>
+          <span class="kbd">Shift+Enter</span>
+        </div>
+      </header>
+
+      <section class="chat-log" id="chatLog"></section>
+
+      <div class="chat-statusbar">
+        <div class="chat-status" id="chatStatus">
+          <span class="chat-status-dot"></span>
+          <span class="chat-status-text">Ready</span>
+        </div>
+      </div>
+
+      <footer class="chat-composer">
+        <textarea
+          id="chatInput"
+          placeholder="Ask about Data Extensions, Journeys, entry readiness…"
+        ></textarea>
+        <button class="primary" id="btnSend">Send</button>
+      </footer>
+    </main>
+
+  </div>
+
+<script>
+const API_BASE = "http://127.0.0.1:8000";
+const logEl = document.getElementById("chatLog");
+const inputEl = document.getElementById("chatInput");
+const statusEl = document.getElementById("chatStatus");
+const statusTextEl = statusEl.querySelector(".chat-status-text");
+
+let history = JSON.parse(localStorage.getItem("sfmc_chat") || "[]");
+
+function save() { localStorage.setItem("sfmc_chat", JSON.stringify(history)); }
+function setStatus(mode, text){
+  // mode: ready | thinking | streaming | error
+  statusEl.setAttribute("data-mode", mode);
+  statusTextEl.textContent = text;
+}
+
+function append(role, text, usedTools, opts = {}){
+  const wrap = document.createElement("div");
+  wrap.className = "chat-msg " + role;
+
+  const bubble = document.createElement("div");
+  bubble.className = "chat-bubble";
+  bubble.textContent = text || "";
+
+  if (opts.id) wrap.dataset.id = opts.id;
+  wrap.appendChild(bubble);
+
+  if (usedTools && usedTools.length) {
+    const meta = document.createElement("div");
+    meta.className = "chat-meta-row";
+    meta.innerHTML = `<span class="tag tool">used: ${usedTools[0].tool}</span>`;
+    wrap.appendChild(meta);
+  }
+
+  logEl.appendChild(wrap);
+  logEl.scrollTop = logEl.scrollHeight;
+  return wrap;
+}
+
+function render() {
+  logEl.innerHTML = "";
+  history.forEach(m => append(m.role, m.text, m.used_tools));
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function updateAssistantBubbleById(id, newText){
+  const node = logEl.querySelector(`.chat-msg.assistant[data-id="${id}"] .chat-bubble`);
+  if (node) node.textContent = newText;
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function setUsedToolById(id, toolName){
+  const msg = logEl.querySelector(`.chat-msg.assistant[data-id="${id}"]`);
+  if (!msg) return;
+  const existing = msg.querySelector(".chat-meta-row");
+  if (existing) return;
+  const meta = document.createElement("div");
+  meta.className = "chat-meta-row";
+  meta.innerHTML = `<span class="tag tool">used: ${toolName}</span>`;
+  msg.appendChild(meta);
+}
+
+async function sendNonStreaming(message){
+  const r = await fetch(API_BASE + "/chat", {
+    method: "POST",
+    headers: { "Content-Type":"application/json" },
+    body: JSON.stringify({ message })
+  });
+  const j = await r.json();
+  if (!r.ok) {
+    const detail = j?.detail ? (typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail)) : `HTTP ${r.status}`;
+    throw new Error(detail);
+  }
+  return j;
+}
+
+async function sendStreaming(message, assistantId){
+  // NDJSON stream from /chat_stream
+  const r = await fetch(API_BASE + "/chat_stream", {
+    method: "POST",
+    headers: { "Content-Type":"application/json" },
+    body: JSON.stringify({ message })
+  });
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    const detail = j?.detail ? (typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail)) : `HTTP ${r.status}`;
+    throw new Error(detail);
+  }
+
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let fullText = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    // NDJSON lines
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+
+    for (const line of lines) {
+      const s = line.trim();
+      if (!s) continue;
+      let evt;
+      try { evt = JSON.parse(s); } catch { continue; }
+
+      if (evt.type === "delta") {
+        fullText += evt.text || "";
+        updateAssistantBubbleById(assistantId, fullText);
+      }
+      if (evt.type === "tool" && evt.tool) {
+        setUsedToolById(assistantId, evt.tool);
+      }
+      if (evt.type === "done") {
+        // no-op, just end marker
+      }
+    }
+  }
+
+  return { answer: fullText };
+}
+
+async function send(){
+  const msg = inputEl.value.trim();
+  if (!msg) return;
+
+  inputEl.value = "";
+  history.push({ role:"user", text: msg });
+  append("user", msg);
+  save();
+
+  const assistantId = "a_" + Math.random().toString(36).slice(2);
+  append("assistant", "", [], { id: assistantId });
+
+  // Step 1 indicator:
+  setStatus("thinking", "Thinking…");
+
+  // Prefer streaming if available; fallback to /chat
+  try {
+    setStatus("streaming", "Working (streaming)…");
+    const out = await sendStreaming(msg, assistantId);
+
+    history.push({ role:"assistant", text: out.answer || "—", used_tools: [] });
+    // We already rendered; just persist
+    save();
+    setStatus("ready", "Ready");
+    return;
+  } catch (e) {
+    // If /chat_stream not available, fallback
+    const errorText = (e && e.message) ? e.message : String(e);
+    if (errorText.includes("404") || errorText.toLowerCase().includes("not found")) {
+      // fallback to non-stream
+    } else {
+      // If it failed mid-stream for another reason, show error but still try fallback once.
+    }
+  }
+
+  try {
+    setStatus("thinking", "Working…");
+    const j = await sendNonStreaming(msg);
+    const answer = j.answer || "—";
+    const used = j.used_tools || [];
+
+    updateAssistantBubbleById(assistantId, answer);
+    if (used.length && used[0].tool) setUsedToolById(assistantId, used[0].tool);
+
+    history.push({ role:"assistant", text: answer, used_tools: used });
+    save();
+    setStatus("ready", "Ready");
+  } catch (e) {
+    const err = "Error: " + ((e && e.message) ? e.message : String(e));
+    updateAssistantBubbleById(assistantId, err);
+    history.push({ role:"assistant", text: err });
+    save();
+    setStatus("error", "Error");
+  }
+}
+
+document.getElementById("btnSend").onclick = send;
+document.getElementById("btnClear").onclick = () => {
+  history = [];
+  save();
+  render();
+  setStatus("ready", "Ready");
+};
+document.getElementById("btnExport").onclick = () => {
+  const blob = new Blob([JSON.stringify(history, null, 2)], { type:"application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "sfmc-chat.json";
+  a.click();
+};
+
+inputEl.addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    send();
+  }
+});
+
+render();
+setStatus("ready", "Ready");
+</script>
+
+</body>
+</html>

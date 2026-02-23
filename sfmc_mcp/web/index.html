@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>SFMC MCP Studio</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <h1>SFMC MCP Studio</h1>
+        <span class="badge">metadata-only • guardrails-first</span>
+      </div>
+      <div class="actions">
+        <button id="btnReload" class="primary">Reload tools</button>
+        <button id="btnHealth" class="small">Ping API</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="container">
+    <div class="grid">
+      <!-- LEFT: tools list -->
+      <div class="card">
+        <div class="card-header">
+          <h2>Tools</h2>
+          <span class="pill safe">Auto schema</span>
+        </div>
+        <div class="card-body">
+          <input id="toolSearch" class="search" placeholder="Search tools by name…" />
+          <div style="height:12px"></div>
+          <div id="toolList" class="tool-list"></div>
+          <div class="statusline" id="leftStatus"></div>
+        </div>
+      </div>
+
+      <!-- RIGHT: tool details -->
+      <div class="card">
+        <div class="card-header">
+          <h2 id="toolTitle">Select a tool</h2>
+          <div class="kv" id="toolPills"></div>
+        </div>
+        <div class="card-body">
+          <div id="toolDescription" class="statusline" style="margin-top:0;">
+            Pick a tool on the left. This panel will show expected args (required vs optional) and generate a JSON template.
+          </div>
+
+          <!-- CHAT -->
+          <div class="section">
+            <div class="section-title">Chat (uses tools automatically)</div>
+            <div class="statusline" style="margin-bottom:10px;">
+              Ask natural questions like: <span class="mono">How many Data Extensions do we have?</span> or <span class="mono">List journeys published</span>.
+              The assistant may call a safe metadata tool behind the scenes.
+            </div>
+
+            <div id="chatLog" class="pre" style="min-height:160px; max-height:280px; overflow:auto;"></div>
+
+            <div style="height:10px"></div>
+            <textarea id="chatInput" placeholder="Ask a question… (e.g., How many DEs are there?)" style="min-height:90px;"></textarea>
+
+            <div class="right-actions">
+              <button id="btnChatSend" class="primary">Send</button>
+              <button id="btnChatClear" class="small danger">Clear chat</button>
+              <span class="statusline" id="chatStatus"></span>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-title">Expected arguments</div>
+            <div id="argsTableWrap"></div>
+
+            <div class="right-actions">
+              <button id="btnUseTemplate" class="small">Use template</button>
+              <button id="btnClearArgs" class="small danger">Clear args</button>
+              <span class="statusline" id="templateStatus"></span>
+            </div>
+
+            <div style="height:10px"></div>
+            <textarea id="argsJson" placeholder='{"some":"json"}'></textarea>
+
+            <div class="right-actions">
+              <button id="btnRun" class="primary">Run</button>
+              <button id="btnExplain">Explain</button>
+              <span class="statusline" id="runStatus"></span>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-title">Results</div>
+            <div class="split">
+              <div>
+                <div class="section-title" style="margin-bottom:8px;">Raw MCP output</div>
+                <div id="rawOut" class="pre"></div>
+              </div>
+              <div>
+                <div class="section-title" style="margin-bottom:8px;">Explain (Ollama)</div>
+                <div id="explainOut" class="pre"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-title">Notes</div>
+            <div class="statusline">
+              This UI uses the tool <span class="mono">inputSchema</span> returned by <span class="mono">/tools</span>.
+              It never queries row-level data; tools are metadata-only by design.
+            </div>
+          </div>
+
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+<script>
+const API_BASE = "http://127.0.0.1:8000";
+
+let ALL_TOOLS = [];
+let TOOL_BY_NAME = new Map();
+let SELECTED_TOOL = null;
+let LAST_RUN_RESULT = null;
+let LAST_RUN_ARGS = null;
+
+const $ = (id) => document.getElementById(id);
+
+function safeText(x){ return (x ?? "").toString(); }
+function shortDesc(desc){
+  const d = (desc || "").trim().replace(/\s+/g, " ");
+  if (!d) return "—";
+  return d.length > 120 ? d.slice(0, 120) + "…" : d;
+}
+
+function getSchema(tool){ return tool?.inputSchema || { type:"object", properties:{} }; }
+function getRequiredSet(schema){
+  const req = schema?.required;
+  return new Set(Array.isArray(req) ? req : []);
+}
+
+function jsonTypeOfSchema(prop){
+  const t = prop?.type;
+  if (t) return t;
+  if (Array.isArray(prop?.anyOf)) {
+    const types = prop.anyOf.map(x => x?.type).filter(Boolean);
+    const nonNull = types.find(x => x !== "null");
+    return nonNull || (types[0] || "any");
+  }
+  return "any";
+}
+
+function templateValueForType(type, prop){
+  if (prop && Object.prototype.hasOwnProperty.call(prop, "default")) return prop.default;
+  switch(type){
+    case "string": return "";
+    case "integer": return 0;
+    case "number": return 0;
+    case "boolean": return false;
+    case "array": return [];
+    case "object": return {};
+    default: return null;
+  }
+}
+
+function buildArgsTemplate(schema){
+  const properties = schema?.properties || {};
+  const required = getRequiredSet(schema);
+  const tmpl = {};
+  for (const [name, prop] of Object.entries(properties)){
+    const t = jsonTypeOfSchema(prop);
+    if (required.has(name)){
+      tmpl[name] = templateValueForType(t, prop);
+    } else {
+      if (prop && Object.prototype.hasOwnProperty.call(prop, "default")){
+        tmpl[name] = prop.default;
+      }
+    }
+  }
+  return tmpl;
+}
+
+function renderArgsTable(tool){
+  const schema = getSchema(tool);
+  const properties = schema?.properties || {};
+  const required = getRequiredSet(schema);
+
+  const rows = Object.entries(properties).map(([name, prop]) => {
+    const type = jsonTypeOfSchema(prop);
+    const isReq = required.has(name);
+    const def = Object.prototype.hasOwnProperty.call(prop, "default") ? JSON.stringify(prop.default) : "—";
+    const title = prop?.title ? safeText(prop.title) : "—";
+    return `
+      <tr>
+        <td class="mono">${name}</td>
+        <td class="mono">${type}</td>
+        <td>${isReq ? '<span class="pill req">required</span>' : '<span class="pill opt">optional</span>'}</td>
+        <td class="mono">${def}</td>
+        <td>${title}</td>
+      </tr>
+    `;
+  }).join("");
+
+  if (!rows){
+    $("argsTableWrap").innerHTML = `<div class="statusline">This tool takes no arguments.</div>`;
+    return;
+  }
+
+  $("argsTableWrap").innerHTML = `
+    <table class="table">
+      <thead>
+        <tr>
+          <th>arg</th>
+          <th>type</th>
+          <th>required?</th>
+          <th>default</th>
+          <th>label</th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>
+  `;
+}
+
+function renderToolList(tools, filter=""){
+  const q = filter.trim().toLowerCase();
+  const filtered = q
+    ? tools.filter(t => (t.name||"").toLowerCase().includes(q))
+    : tools;
+
+  $("toolList").innerHTML = filtered.map(t => {
+    const active = (SELECTED_TOOL && SELECTED_TOOL.name === t.name) ? "active" : "";
+    return `
+      <div class="tool-item ${active}" data-name="${t.name}">
+        <p class="tool-name">${t.name}</p>
+        <p class="tool-desc">${shortDesc(t.description)}</p>
+      </div>
+    `;
+  }).join("");
+
+  $("leftStatus").innerHTML = `<span class="ok">${filtered.length}</span> tools shown`;
+  document.querySelectorAll(".tool-item").forEach(el => {
+    el.addEventListener("click", () => {
+      const name = el.getAttribute("data-name");
+      selectTool(name);
+    });
+  });
+}
+
+function setPills(tool){
+  const schema = getSchema(tool);
+  const req = getRequiredSet(schema);
+  const propCount = Object.keys(schema?.properties || {}).length;
+  const pills = [];
+  if (propCount === 0) pills.push(`<span class="pill">no args</span>`);
+  else pills.push(`<span class="pill">${propCount} args</span>`);
+  if (req.size > 0) pills.push(`<span class="pill req">${req.size} required</span>`);
+  else pills.push(`<span class="pill opt">all optional</span>`);
+  pills.push(`<span class="pill safe">metadata-only</span>`);
+  $("toolPills").innerHTML = pills.join("");
+}
+
+function selectTool(name){
+  const tool = TOOL_BY_NAME.get(name);
+  if (!tool) return;
+  SELECTED_TOOL = tool;
+  LAST_RUN_RESULT = null;
+  LAST_RUN_ARGS = null;
+
+  $("toolTitle").textContent = tool.name;
+  $("toolDescription").textContent = (tool.description || "").trim() || "—";
+  setPills(tool);
+
+  renderArgsTable(tool);
+
+  const tmpl = buildArgsTemplate(getSchema(tool));
+  const pretty = JSON.stringify(tmpl, null, 2);
+  $("argsJson").value = pretty === "{}" ? "" : pretty;
+  $("templateStatus").textContent = "Template generated from inputSchema.";
+
+  $("rawOut").textContent = "";
+  $("explainOut").textContent = "";
+  $("runStatus").textContent = "";
+
+  renderToolList(ALL_TOOLS, $("toolSearch").value);
+}
+
+async function apiGet(path){
+  const r = await fetch(`${API_BASE}${path}`);
+  if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+  return await r.json();
+}
+
+async function apiPost(path, body){
+  const r = await fetch(`${API_BASE}${path}`, {
+    method:"POST",
+    headers: { "Content-Type":"application/json" },
+    body: JSON.stringify(body),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const detail = j?.detail ? (typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail)) : `${r.status} ${r.statusText}`;
+    throw new Error(detail);
+  }
+  return j;
+}
+
+async function reloadTools(){
+  $("leftStatus").textContent = "Loading…";
+  const j = await apiGet("/tools");
+  const tools = Array.isArray(j.tools) ? j.tools : [];
+  ALL_TOOLS = tools;
+  TOOL_BY_NAME = new Map(tools.map(t => [t.name, t]));
+  renderToolList(ALL_TOOLS, $("toolSearch").value);
+
+  if (!SELECTED_TOOL && tools.length){
+    selectTool(tools[0].name);
+  }
+}
+
+function parseArgsTextarea(){
+  const raw = $("argsJson").value.trim();
+  if (!raw) return {};
+  try{ return JSON.parse(raw); }
+  catch(e){ throw new Error("Args JSON is invalid. Fix JSON syntax and try again."); }
+}
+
+async function runSelectedTool(){
+  if (!SELECTED_TOOL) return;
+  $("runStatus").innerHTML = `Running <span class="mono">${SELECTED_TOOL.name}</span>…`;
+  $("rawOut").textContent = "";
+  $("explainOut").textContent = "";
+
+  let args;
+  try { args = parseArgsTextarea(); }
+  catch(e){ $("runStatus").innerHTML = `<span class="bad">${safeText(e.message)}</span>`; return; }
+
+  const payload = { tool: SELECTED_TOOL.name, args };
+  try{
+    const res = await apiPost("/run", payload);
+    LAST_RUN_RESULT = res;
+    LAST_RUN_ARGS = args;
+    $("rawOut").textContent = JSON.stringify(res, null, 2);
+    $("runStatus").innerHTML = `<span class="ok">OK</span> • tool executed`;
+  }catch(e){
+    $("rawOut").textContent = safeText(e.message);
+    $("runStatus").innerHTML = `<span class="bad">Error</span> • ${safeText(e.message)}`;
+  }
+}
+
+async function explainLast(){
+  if (!SELECTED_TOOL) return;
+  if (!LAST_RUN_RESULT){
+    $("explainOut").textContent = "Run the tool first.";
+    return;
+  }
+  $("explainOut").textContent = "Explaining…";
+
+  try{
+    const res = await apiPost("/explain", {
+      tool: SELECTED_TOOL.name,
+      args: LAST_RUN_ARGS ?? {},
+      result: LAST_RUN_RESULT
+    });
+
+    const text = (res?.content && Array.isArray(res.content) && res.content[0]?.text)
+      ? res.content[0].text
+      : JSON.stringify(res, null, 2);
+
+    $("explainOut").textContent = text;
+  }catch(e){
+    $("explainOut").textContent = safeText(e.message);
+  }
+}
+
+function useTemplate(){
+  if (!SELECTED_TOOL) return;
+  const tmpl = buildArgsTemplate(getSchema(SELECTED_TOOL));
+  const pretty = JSON.stringify(tmpl, null, 2);
+  $("argsJson").value = pretty === "{}" ? "" : pretty;
+  $("templateStatus").textContent = "Template applied.";
+}
+
+function clearArgs(){
+  $("argsJson").value = "";
+  $("templateStatus").textContent = "Args cleared.";
+}
+
+async function pingApi(){
+  try{
+    await apiGet("/tools");
+    alert("API OK: /tools reachable.");
+  }catch(e){
+    alert("API error: " + safeText(e.message));
+  }
+}
+
+/* -------------------------------
+   CHAT
+-------------------------------- */
+function chatAppend(role, text){
+  const log = $("chatLog");
+  const prefix = role === "user" ? "YOU" : "ASSISTANT";
+  const block = `${prefix}:\n${text}\n\n`;
+  log.textContent = (log.textContent || "") + block;
+  log.scrollTop = log.scrollHeight;
+}
+
+async function chatSend(){
+  const msg = $("chatInput").value.trim();
+  if (!msg) return;
+  $("chatStatus").textContent = "Sending…";
+  chatAppend("user", msg);
+  $("chatInput").value = "";
+
+  try{
+    const res = await apiPost("/chat", { message: msg });
+    const used = Array.isArray(res.used_tools) && res.used_tools.length
+      ? `\n\n(used tool: ${res.used_tools[0].tool})`
+      : "";
+    chatAppend("assistant", (res.answer || "—") + used);
+    $("chatStatus").innerHTML = `<span class="ok">OK</span>`;
+  }catch(e){
+    chatAppend("assistant", "Error: " + safeText(e.message));
+    $("chatStatus").innerHTML = `<span class="bad">Error</span> • ${safeText(e.message)}`;
+  }
+}
+
+function chatClear(){
+  $("chatLog").textContent = "";
+  $("chatStatus").textContent = "Cleared.";
+}
+
+// Wire up
+$("btnReload").addEventListener("click", () => reloadTools().catch(e => {
+  $("leftStatus").innerHTML = `<span class="bad">Error</span> • ${safeText(e.message)}`;
+}));
+$("btnHealth").addEventListener("click", pingApi);
+
+$("toolSearch").addEventListener("input", () => renderToolList(ALL_TOOLS, $("toolSearch").value));
+
+$("btnRun").addEventListener("click", runSelectedTool);
+$("btnExplain").addEventListener("click", explainLast);
+$("btnUseTemplate").addEventListener("click", useTemplate);
+$("btnClearArgs").addEventListener("click", clearArgs);
+
+$("btnChatSend").addEventListener("click", chatSend);
+$("btnChatClear").addEventListener("click", chatClear);
+$("chatInput").addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") chatSend();
+});
+
+// Init
+reloadTools().catch(e => {
+  $("leftStatus").innerHTML = `<span class="bad">Error</span> • ${safeText(e.message)}<br/>Is the API running on ${API_BASE}?`;
+});
+</script>
+</body>
+</html>
